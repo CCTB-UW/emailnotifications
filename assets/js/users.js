@@ -2,7 +2,10 @@ import $ from "jquery";
 import CTFd from "./compat/CTFd";
 import { ezAlert, ezQuery } from "./compat/ezq";
 import "./compat/json";
-import "./main";
+
+// Replaces only the core page entry; the admin main chunk still bootstraps
+// the page. This bundle has its own CTFd instance and only needs its config.
+CTFd.init(window.init);
 
 function deleteSelectedUsers(_event) {
   let userIDs = $("input[data-user-id]:checked").map(function () {

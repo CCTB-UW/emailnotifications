@@ -1,11 +1,8 @@
-import re
-
-from flask import Blueprint, render_template, request, url_for
+from flask import Blueprint, get_template_attribute, render_template, request
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.sql import not_
 
 from CTFd.cache import cache
-from CTFd.models import Challenges, Tracking, Users, UserTokens, db
+from CTFd.models import Users, db
 from CTFd.plugins.emailnotifications.forms import forms
 from CTFd.plugins.emailnotifications.utils import (
     UserNotifs,
@@ -15,19 +12,17 @@ from CTFd.plugins.emailnotifications.utils import (
 from CTFd.plugins.LuaUtils import (
     ConfigPanel,
     _LuaAsset,
-    merge_text,
+    extend_page,
+    insert,
     run_after_route,
     run_before_route,
+    table_column,
     toggle_config,
 )
 from CTFd.utils import get_config, set_config
-from CTFd.utils.config import is_teams_mode
 from CTFd.utils.decorators import admins_only, authed_only, ratelimit
 from CTFd.utils.decorators.visibility import check_registration_visibility
-from CTFd.utils.helpers import get_errors, get_infos, markup
-from CTFd.utils.logging import log
-from CTFd.utils.modes import TEAMS_MODE
-from CTFd.utils.user import get_current_team, get_current_user, is_admin
+from CTFd.utils.user import get_current_user, is_admin
 
 cache.memoize()
 
@@ -39,6 +34,10 @@ emailNotifs = Blueprint(
     template_folder="templates",
     static_folder="staticAssets",
 )
+
+
+def snippet(name):
+    return get_template_attribute("snippets/emailNotifFields.html", name)
 
 
 def load(app):
@@ -130,76 +129,26 @@ def load(app):
 
     run_after_route(app, "auth.register", notif_register)
 
-    @authed_only
-    def notif_settings(toModify):
-        infos = get_infos()
-        errors = get_errors()
-
+    def notif_settings_field(_element):
+        if not (get_config("allowUserCheckmarkNotif") and get_config("sendEmailNotif")):
+            return None
         user = get_current_user()
+        if user is None:
+            return None
+        return snippet("settings_field")(get_user_check(user.id))
 
-        if is_teams_mode() and get_current_team() is None:
-            team_url = url_for("teams.private")
-            infos.append(
-                markup(
-                    f'In order to participate you must either <a href="{team_url}">join or create a team</a>.'
-                )
+    # notifications select under the country field of the user's settings
+    extend_page(
+        app,
+        "views.settings",
+        [
+            insert(
+                "after",
+                'form[x-data="SettingsForm"] .mb-3:has(> select[name="country"])',
+                notif_settings_field,
             )
-
-        tokens = UserTokens.query.filter_by(user_id=user.id).all()
-
-        prevent_name_change = get_config("prevent_name_change")
-
-        if get_config("verify_emails") and not user.verified:
-            confirm_url = markup(url_for("auth.confirm"))
-            infos.append(
-                markup(
-                    "Your email address isn't confirmed!<br>"
-                    "Please check your email to confirm your email address.<br><br>"
-                    f'To have the confirmation email resent please <a href="{confirm_url}">click here</a>.'
-                )
-            )
-
-        if get_config("allowUserCheckmarkNotif") and get_config("sendEmailNotif"):
-            notif_enabled = True
-            query = db.session.execute(
-                UserNotifs.__table__.select().where(UserNotifs.user == user.id)
-            ).first()
-            if query:
-                if query[3]:
-                    notifs_mail = "true"
-                else:
-                    notifs_mail = "false"
-            else:
-                db.session.query(UserNotifs).filter(UserNotifs.user == user.id).update(
-                    {"data": False}
-                )
-                db.session.commit()
-                notifs_mail = "false"
-        else:
-            notif_enabled = False
-            notifs_mail = "false"
-
-        template = render_template(
-            "notificationSettings.html",
-            name=user.name,
-            email=user.email,
-            language=user.language,
-            website=user.website,
-            affiliation=user.affiliation,
-            country=user.country,
-            tokens=tokens,
-            prevent_name_change=prevent_name_change,
-            infos=infos,
-            errors=errors,
-            checked=notifs_mail,
-            notifications_enabled=notif_enabled,
-        )
-
-        merged = merge_text(toModify[0], template)
-
-        return merged
-
-    run_after_route(app, "views.settings", notif_settings)
+        ],
+    )
 
     @authed_only
     def set_notif_check():
@@ -240,103 +189,51 @@ def load(app):
 
     run_before_route(app, "api.users_user_public", delete_user)
 
-    @admins_only
-    def modify_user(res, user_id):
-        # Get user object
-        user = Users.query.filter_by(id=user_id).first_or_404()
+    def admin_user_operations(user_id):
+        if not (get_config("sendEmailNotif") and get_config("allowUserCheckmarkNotif")):
+            return []
+        user = Users.query.filter_by(id=user_id).first()
+        if user is None:
+            return []
+        # notifications select under the country field of the "edit user" modal
+        return [
+            insert(
+                "after",
+                '#user-info-edit-form .form-group:has(> select[name="country"])',
+                snippet("admin_edit_field")(user),
+            )
+        ]
 
-        # Get the user's solves
-        solves = user.get_solves(admin=True)
+    extend_page(app, "admin.users_detail", admin_user_operations)
 
-        # Get challenges that the user is missing
-        if get_config("user_mode") == TEAMS_MODE:
-            if user.team:
-                all_solves = user.team.get_solves(admin=True)
-            else:
-                all_solves = user.get_solves(admin=True)
-        else:
-            all_solves = user.get_solves(admin=True)
+    def notif_column(soup):
+        boxes = soup.select("#teamsboard tbody input[data-user-id]")
+        user_ids = [int(box["data-user-id"]) for box in boxes]
+        enabled = {
+            uid
+            for (uid,) in db.session.query(UserNotifs.user).filter(
+                UserNotifs.user.in_(user_ids), UserNotifs.data.is_(True)
+            )
+        }
 
-        solve_ids = [s.challenge_id for s in all_solves]
-        missing = Challenges.query.filter(not_(Challenges.id.in_(solve_ids))).all()
+        def cell(row):
+            box = row.select_one("input[data-user-id]")
+            check = "true" if box and int(box["data-user-id"]) in enabled else "false"
+            return snippet("list_cell")(check)
 
-        # Get IP addresses that the User has used
-        addrs = (
-            Tracking.query.filter_by(user_id=user_id)
-            .order_by(Tracking.date.desc())
-            .all()
-        )
+        table_column("#teamsboard", snippet("list_header")(), cell)(soup)
 
-        # Get Fails
-        fails = user.get_fails(admin=True)
-
-        # Get Awards
-        awards = user.get_awards(admin=True)
-
-        # Check if the user has an account (team or user)
-        # so that we don't throw an error if they dont
-        if user.account:
-            score = user.account.get_score(admin=True)
-            place = user.account.get_place(admin=True)
-        else:
-            score = None
-            place = None
-
-        return merge_text(
-            res[0],
-            render_template(
-                "AdminUser.html",
-                solves=solves,
-                user=user,
-                addrs=addrs,
-                score=score,
-                missing=missing,
-                place=place,
-                fails=fails,
-                awards=awards,
+    extend_page(
+        app,
+        "admin.users_listing",
+        [
+            notif_column,
+            # our users.js: core bulk edit plus the notifications field. Only the
+            # page entry is replaced; the admin main chunk is its own <script>
+            insert(
+                "replace",
+                'script[src*="pages/users-"]',
+                lambda _el: _LuaAsset("emailnotifications").js("assets/js/users.js"),
             ),
-        )
-
-    run_after_route(app, "admin.users_detail", modify_user)
-
-    @admins_only
-    def modify_users(res):
-        q = request.args.get("q")
-        field = request.args.get("field")
-        page = abs(request.args.get("page", 1, type=int))
-        filters = []
-        users = []
-
-        if q:
-            # The field exists as an exposed column
-            if Users.__mapper__.has_property(field):
-                filters.append(getattr(Users, field).like("%{}%".format(q)))
-
-        if q and field == "ip":
-            users = (
-                Users.query.join(Tracking, Users.id == Tracking.user_id)
-                .filter(Tracking.ip.like("%{}%".format(q)))
-                .order_by(Users.id.asc())
-                .paginate(page=page, per_page=50, error_out=False)
-            )
-        else:
-            users = (
-                Users.query.filter(*filters)
-                .order_by(Users.id.asc())
-                .paginate(page=page, per_page=50, error_out=False)
-            )
-
-        args = dict(request.args)
-        args.pop("page", 1)
-        edited = re.sub("<script\s+type=\"module\"\s+src=\"\/themes\/admin.+<\/script>","",str(res[0]))
-
-        return merge_text(edited,render_template(
-            "AdminUsers.html",
-            users=users,
-            prev_page=url_for(request.endpoint, page=users.prev_num, **args),
-            next_page=url_for(request.endpoint, page=users.next_num, **args),
-            q=q,
-            field=field,
-        ))
-    
-    run_after_route(app, "admin.users_listing", modify_users)
+        ],
+    )

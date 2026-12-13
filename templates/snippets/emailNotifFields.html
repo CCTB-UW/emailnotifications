@@ -1,0 +1,36 @@
+{# Added to core pages via LuaUtils.extend_page (see emailnotifications/__init__.py) #}
+
+{# views.settings: user's own settings form #}
+{% macro settings_field(checked) -%}
+{% with form = NotificationForms.settings.SettingsForm(notifications=checked) %}
+<div class="mb-3">
+  <b>{{ form.notifications.label(class="form-label") }}</b>
+  {{ form.notifications(class="form-select") }}
+</div>
+{% endwith %}
+{%- endmacro %}
+
+{# admin.users_detail: admin "edit user" modal #}
+{% macro admin_edit_field(user) -%}
+{% with form = NotificationForms.users.UserEditForm(obj=user, notifications=NotificationsGetCheck(user.id)) %}
+<div class="form-group">
+  {{ form.notifications.label }}
+  {{ form.notifications(class="form-control custom-select", autocomplete="off") }}
+</div>
+{% endwith %}
+{%- endmacro %}
+
+{# admin.users_listing: "Email Notifs" column #}
+{% macro list_header() -%}
+<th class="sort-col text-center px-0"><b>Email Notifs</b></th>
+{%- endmacro %}
+
+{% macro list_cell(check) -%}
+<td class="d-md-table-cell d-lg-table-cell text-center" value="{{ check }}">
+  {% if check == "true" %}
+    <span class="badge badge-success">enabled</span>
+  {% else %}
+    <span class="badge badge-danger">disabled</span>
+  {% endif %}
+</td>
+{%- endmacro %}
